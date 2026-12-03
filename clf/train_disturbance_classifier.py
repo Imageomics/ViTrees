@@ -37,9 +37,11 @@ from torch.utils.data import DataLoader, Dataset, Sampler
 
 # --- Defaults ----------------------------------------------------------------
 
-SHARD_DIR = Path("/fs/ess/PAS2136/SAtrEes/saev/shards/b0d74ed4")
+SHARD_DIR = Path("/fs/ess/PAS2136/SAtrEes/saev/shards/8b497ad8")
 LABELS_NPZ = Path("/fs/ess/PAS2136/fangxun/FloraPalooza/SAtrEes/clf/output/disturbance_labels.npz")
 DEFAULT_OUT = Path("/fs/ess/PAS2136/fangxun/FloraPalooza/SAtrEes/clf/output")
+
+NO_LABEL = "_NO_LABEL_"
 
 TOKENS_PER_IMAGE = 256  # 16x16 content patches (CLS excluded)
 D_MODEL = 1024
@@ -317,6 +319,8 @@ def main():
                         help="Use class-balanced batch sampling")
     parser.add_argument("--exclude_not_mapped", action="store_true",
                         help="Exclude 'Not Mapped' patches from train and test")
+    parser.add_argument("--exclude_out_boundary", action="store_true",
+                        help="Exclude patches outside AOP boundary (in_boundary=False)")
     parser.add_argument("--max_years_since", type=float, default=None,
                         help="Only keep patches with disturb_years_since <= X")
     parser.add_argument("--min_recent_yr", type=float, default=None,
@@ -335,6 +339,7 @@ def main():
     print(f"Target: {args.target}")
     print(f"Balanced sampling: {args.balanced}")
     print(f"Exclude Not Mapped: {args.exclude_not_mapped}")
+    print(f"Exclude out-of-boundary: {args.exclude_out_boundary}")
 
     # -- Load data --
     print("Loading activations...")
@@ -353,45 +358,79 @@ def main():
     )
     print(f"  {raw_labels.shape[0]} labels ({time.time()-t0:.1f}s)")
 
-    # -- Encode labels --
+    # -- Load has_label mask (skip images missing from CSV) --
+    npz_data = np.load(str(args.labels_npz), allow_pickle=True)
+    if "has_label" in npz_data:
+        has_label = npz_data["has_label"]
+        n_unlabeled = int((~has_label).sum())
+        if n_unlabeled > 0:
+            print(f"  {n_unlabeled} images have no CSV labels (will be excluded)")
+    else:
+        has_label = np.ones(n_images, dtype=bool)
+
+    # -- Encode labels (exclude NO_LABEL from the encoder) --
+    valid_mask = raw_labels != NO_LABEL
     le = LabelEncoder()
-    encoded_labels = le.fit_transform(raw_labels)
+    le.fit(raw_labels[valid_mask])
+    # Encode all; NO_LABEL patches get a placeholder -1
+    encoded_labels = np.full(len(raw_labels), -1, dtype=np.int64)
+    encoded_labels[valid_mask] = le.transform(raw_labels[valid_mask])
     n_classes = len(le.classes_)
     print(f"  {n_classes} classes: {le.classes_.tolist()}")
 
-    # -- Image-level train/test split --
+    # -- Image-level train/test split (only images with labels) --
     print("Splitting train/test at image level...")
-    image_ids = np.arange(n_images)
+    labeled_image_ids = np.where(has_label)[0]
     splitter = GroupShuffleSplit(n_splits=1, test_size=args.test_frac,
                                 random_state=args.seed)
-    train_idx, test_idx = next(splitter.split(image_ids, groups=image_ids))
-    train_idx = np.sort(train_idx)
-    test_idx = np.sort(test_idx)
+    split_idx_train, split_idx_test = next(
+        splitter.split(labeled_image_ids, groups=labeled_image_ids)
+    )
+    train_idx = np.sort(labeled_image_ids[split_idx_train])
+    test_idx = np.sort(labeled_image_ids[split_idx_test])
     print(f"  Train: {len(train_idx)} images ({len(train_idx)*256} patches)")
     print(f"  Test:  {len(test_idx)} images ({len(test_idx)*256} patches)")
 
-    # -- Temporal filter mask --
-    use_filtering = args.exclude_not_mapped or args.max_years_since is not None or args.min_recent_yr is not None
+    # -- Patch filter mask --
+    use_filtering = (args.exclude_not_mapped or args.exclude_out_boundary
+                     or args.max_years_since is not None
+                     or args.min_recent_yr is not None)
     patch_mask = None
 
-    if args.max_years_since is not None or args.min_recent_yr is not None:
-        # Need temporal data from npz
-        if args.max_years_since is not None:
-            years_since = load_temporal_field(Path(args.labels_npz), "disturb_years_since")
-            patch_mask = ~np.isnan(years_since) & (years_since <= args.max_years_since)
+    # Boundary filter
+    if args.exclude_out_boundary:
+        if "in_boundary" in npz_data:
+            boundary = npz_data["in_boundary"]
+            patch_mask = boundary.copy()
             n_valid = patch_mask.sum()
-            print(f"  Temporal filter: disturb_years_since <= {args.max_years_since} "
+            print(f"  Boundary filter: in_boundary=True "
                   f"-> {n_valid:,} patches pass ({100*n_valid/len(patch_mask):.1f}%)")
-        if args.min_recent_yr is not None:
-            recent_yr = load_temporal_field(Path(args.labels_npz), "disturb_recent_yr")
-            yr_mask = ~np.isnan(recent_yr) & (recent_yr >= args.min_recent_yr)
-            if patch_mask is None:
-                patch_mask = yr_mask
-            else:
-                patch_mask = patch_mask & yr_mask
-            n_valid = patch_mask.sum()
-            print(f"  Temporal filter: disturb_recent_yr >= {args.min_recent_yr} "
-                  f"-> {n_valid:,} patches pass ({100*n_valid/len(patch_mask):.1f}%)")
+        else:
+            print("  WARNING: in_boundary not found in npz, skipping boundary filter")
+
+    # Temporal filters
+    if args.max_years_since is not None:
+        years_since = load_temporal_field(Path(args.labels_npz), "disturb_years_since")
+        yr_mask = ~np.isnan(years_since) & (years_since <= args.max_years_since)
+        patch_mask = yr_mask if patch_mask is None else (patch_mask & yr_mask)
+        n_valid = patch_mask.sum()
+        print(f"  Temporal filter: disturb_years_since <= {args.max_years_since} "
+              f"-> {n_valid:,} patches pass ({100*n_valid/len(patch_mask):.1f}%)")
+    if args.min_recent_yr is not None:
+        recent_yr = load_temporal_field(Path(args.labels_npz), "disturb_recent_yr")
+        yr_mask = ~np.isnan(recent_yr) & (recent_yr >= args.min_recent_yr)
+        patch_mask = yr_mask if patch_mask is None else (patch_mask & yr_mask)
+        n_valid = patch_mask.sum()
+        print(f"  Temporal filter: disturb_recent_yr >= {args.min_recent_yr} "
+              f"-> {n_valid:,} patches pass ({100*n_valid/len(patch_mask):.1f}%)")
+
+    # Also exclude NO_LABEL patches (from missing images)
+    no_label_mask = (encoded_labels != -1)
+    if patch_mask is None:
+        patch_mask = no_label_mask
+    else:
+        patch_mask = patch_mask & no_label_mask
+    use_filtering = use_filtering or (~no_label_mask).any()
 
     # -- Datasets & loaders --
     exclude_labels = set()
@@ -418,7 +457,11 @@ def main():
                 if old_idx not in exclude_labels:
                     remap[old_idx] = new_idx
                     new_idx += 1
-            encoded_labels = remap[encoded_labels]
+            # Only remap valid entries (keep -1 as -1)
+            valid = encoded_labels >= 0
+            remapped = np.full_like(encoded_labels, -1)
+            remapped[valid] = remap[encoded_labels[valid]]
+            encoded_labels = remapped
             train_ds.labels = encoded_labels
             test_ds.labels = encoded_labels
             le = le_filtered
@@ -521,6 +564,7 @@ def main():
         "n_classes": n_classes,
         "balanced": args.balanced,
         "exclude_not_mapped": args.exclude_not_mapped,
+        "exclude_out_boundary": args.exclude_out_boundary,
         "max_years_since": args.max_years_since,
         "min_recent_yr": args.min_recent_yr,
         "n_train_images": int(len(train_idx)),
@@ -540,6 +584,7 @@ def main():
         f.write(f"Target: {args.target}\n")
         f.write(f"Balanced sampling: {args.balanced}\n")
         f.write(f"Exclude Not Mapped: {args.exclude_not_mapped}\n")
+        f.write(f"Exclude out-of-boundary: {args.exclude_out_boundary}\n")
         if args.max_years_since is not None:
             f.write(f"Max years since: {args.max_years_since}\n")
         if args.min_recent_yr is not None:

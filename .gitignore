@@ -54,3 +54,4 @@ rsconnect/
 # classifier output
 clf/output
 clf/slurm_output
+clf/vis/slurm_output
